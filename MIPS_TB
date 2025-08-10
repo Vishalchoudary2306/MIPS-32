@@ -1,0 +1,45 @@
+
+module tb_mips32_pipeline;
+  reg clk, rstn;
+  
+  mips32_pipeline uut (.clk(clk), .rstn(rstn));
+  
+  // Clock generation
+  initial begin
+    clk = 0;
+    forever #5 clk = ~clk;
+  end
+  
+  // Test sequence
+  initial begin
+    $dumpfile("mips32_pipeline.vcd");
+    $dumpvars(0, tb_mips32_pipeline);
+    
+    rstn = 0;
+    #15 rstn = 1;
+    
+    // Run for enough cycles to see pipeline effects
+    #500;
+    
+    $display("Register values:");
+    $display("R1 = %h", uut.u_rf.rf[1]);
+    $display("R2 = %h", uut.u_rf.rf[2]);
+    $display("R3 = %h", uut.u_rf.rf[3]);
+    $display("R4 = %h", uut.u_rf.rf[4]);
+    $display("R5 = %h", uut.u_rf.rf[5]);
+    
+    $finish;
+  end
+  
+  // Monitor hazards and forwarding
+  always @(posedge clk) begin
+    if (uut.pc_write_en == 0) 
+      $display("Time %0t: Load-use stall detected", $time);
+    if (uut.fwdA != 2'b00)
+      $display("Time %0t: Forward A = %b", $time, uut.fwdA);
+    if (uut.fwdB != 2'b00)
+      $display("Time %0t: Forward B = %b", $time, uut.fwdB);
+    if (uut.if_flush)
+      $display("Time %0t: Branch/Jump flush", $time);
+  end
+endmodule
