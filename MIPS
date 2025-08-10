@@ -1,0 +1,600 @@
+module mips32_pipeline (
+  input  wire clk,
+  input  wire rstn
+);
+  // Clock gating enables
+  wire pc_write_en, ifid_write_en, if_flush, id_flush, ex_flush;
+  wire en_if, en_id, en_ex, en_mem, en_wb;
+  wire gclk_if, gclk_id, gclk_ex, gclk_mem, gclk_wb;
+  
+  assign en_if = pc_write_en;
+  assign en_id = ifid_write_en;
+  assign en_ex = 1'b1;
+  assign en_mem = 1'b1;
+  assign en_wb = 1'b1;
+
+  clock_gater cg_if  (.clk(clk), .en(en_if),  .gclk(gclk_if));
+  clock_gater cg_id  (.clk(clk), .en(en_id),  .gclk(gclk_id));
+  clock_gater cg_ex  (.clk(clk), .en(en_ex),  .gclk(gclk_ex));
+  clock_gater cg_mem (.clk(clk), .en(en_mem), .gclk(gclk_mem));
+  clock_gater cg_wb  (.clk(clk), .en(en_wb),  .gclk(gclk_wb));
+
+  // IF stage
+  reg  [31:0] pc;
+  wire [31:0] pc_next, pc_plus4, instr_if;
+  assign pc_plus4 = pc + 32'd4;
+
+  always @(posedge gclk_if or negedge rstn) begin
+    if (!rstn) pc <= 32'h0000_0000;
+    else pc <= pc_next;
+  end
+
+  instr_mem u_imem (.addr(pc[31:2]), .instr(instr_if));
+
+  // IF/ID pipeline register
+  wire [31:0] ifid_pc_plus4, ifid_instr;
+  if_id u_ifid (
+    .clk(gclk_id), .rstn(rstn),
+    .write_en(1'b1), .flush(if_flush),
+    .pc_plus4_in(pc_plus4), .instr_in(instr_if),
+    .pc_plus4_out(ifid_pc_plus4), .instr_out(ifid_instr)
+  );
+
+  // ID stage: decode
+  wire [5:0]  id_op   = ifid_instr[31:26];
+  wire [4:0]  id_rs   = ifid_instr[25:21];
+  wire [4:0]  id_rt   = ifid_instr[20:16];
+  wire [4:0]  id_rd   = ifid_instr[15:11];
+  wire [5:0]  id_func = ifid_instr[5:0];
+  wire [15:0] id_imm  = ifid_instr[15:0];
+  wire [25:0] id_jaddr = ifid_instr[25:0];
+
+  // Main control
+  wire id_RegDst, id_RegWrite, id_ALUSrc, id_MemWrite, id_MemRead, id_MemToReg;
+  wire id_BranchEQ, id_BranchNE, id_Jump;
+  wire [2:0] id_ALUOp;
+  
+  control u_ctrl (
+    .op(id_op),
+    .RegDst(id_RegDst), .RegWrite(id_RegWrite), .ALUSrc(id_ALUSrc),
+    .MemWrite(id_MemWrite), .MemRead(id_MemRead), .MemToReg(id_MemToReg),
+    .BranchEQ(id_BranchEQ), .BranchNE(id_BranchNE), .Jump(id_Jump),
+    .ALUOp(id_ALUOp)
+  );
+
+  // Apply flush to control signals
+  wire RegDst   = id_flush ? 1'b0 : id_RegDst;
+  wire RegWrite = id_flush ? 1'b0 : id_RegWrite;
+  wire ALUSrc   = id_flush ? 1'b0 : id_ALUSrc;
+  wire MemWrite = id_flush ? 1'b0 : id_MemWrite;
+  wire MemRead  = id_flush ? 1'b0 : id_MemRead;
+  wire MemToReg = id_flush ? 1'b0 : id_MemToReg;
+  wire BranchEQ = id_flush ? 1'b0 : id_BranchEQ;
+  wire BranchNE = id_flush ? 1'b0 : id_BranchNE;
+  wire Jump     = id_flush ? 1'b0 : id_Jump;
+  wire [2:0] ALUOp = id_flush ? 3'b000 : id_ALUOp;
+
+  // Register file
+  wire [31:0] id_rs_data, id_rt_data;
+  wire        wb_RegWrite;
+  wire [4:0]  wb_rd_addr;
+  wire [31:0] wb_wdata;
+
+  regfile u_rf (
+    .clk(gclk_wb), .we(wb_RegWrite),
+    .ra1(id_rs), .ra2(id_rt), .wa(wb_rd_addr), .wd(wb_wdata),
+    .rd1(id_rs_data), .rd2(id_rt_data)
+  );
+
+  wire [31:0] id_imm_ext;
+  sign_extend u_se(.in(id_imm), .out(id_imm_ext));
+
+  // ID/EX pipeline register
+  wire        ex_RegDst, ex_RegWrite, ex_ALUSrc, ex_MemWrite, ex_MemRead, ex_MemToReg;
+  wire        ex_BranchEQ, ex_BranchNE, ex_Jump;
+  wire [2:0]  ex_ALUOp;
+  wire [31:0] ex_pc_plus4, ex_rs_data, ex_rt_data, ex_imm_ext;
+  wire [4:0]  ex_rs, ex_rt, ex_rd;
+  wire [5:0]  ex_func;
+  wire [25:0] ex_jaddr;
+
+  id_ex u_idex (
+    .clk(gclk_ex), .rstn(rstn), .flush(ex_flush),
+    .RegDst_in(RegDst), .RegWrite_in(RegWrite), .ALUSrc_in(ALUSrc),
+    .MemWrite_in(MemWrite), .MemRead_in(MemRead), .MemToReg_in(MemToReg),
+    .BranchEQ_in(BranchEQ), .BranchNE_in(BranchNE), .Jump_in(Jump),
+    .ALUOp_in(ALUOp),
+    .pc_plus4_in(ifid_pc_plus4), .rs_data_in(id_rs_data), .rt_data_in(id_rt_data),
+    .imm_ext_in(id_imm_ext), .rs_in(id_rs), .rt_in(id_rt), .rd_in(id_rd),
+    .func_in(id_func), .jaddr_in(id_jaddr),
+    
+    .RegDst_out(ex_RegDst), .RegWrite_out(ex_RegWrite), .ALUSrc_out(ex_ALUSrc),
+    .MemWrite_out(ex_MemWrite), .MemRead_out(ex_MemRead), .MemToReg_out(ex_MemToReg),
+    .BranchEQ_out(ex_BranchEQ), .BranchNE_out(ex_BranchNE), .Jump_out(ex_Jump),
+    .ALUOp_out(ex_ALUOp),
+    .pc_plus4_out(ex_pc_plus4), .rs_data_out(ex_rs_data), .rt_data_out(ex_rt_data),
+    .imm_ext_out(ex_imm_ext), .rs_out(ex_rs), .rt_out(ex_rt), .rd_out(ex_rd),
+    .func_out(ex_func), .jaddr_out(ex_jaddr)
+  );
+
+  // EX stage: ALU and forwarding
+  wire [3:0] ex_ALUCtrl;
+  alu_control u_aluctrl (.ALUOp(ex_ALUOp), .func(ex_func), .ALUCtrl(ex_ALUCtrl));
+
+  // Forwarding
+  wire [1:0] fwdA, fwdB;
+  wire [4:0] mem_rd_addr;
+  wire       mem_RegWrite;
+  
+  forwarding_unit u_fwd (
+    .idex_rs(ex_rs), .idex_rt(ex_rt),
+    .exmem_regwrite(mem_RegWrite), .exmem_rd(mem_rd_addr),
+    .memwb_regwrite(wb_RegWrite), .memwb_rd(wb_rd_addr),
+    .fwdA(fwdA), .fwdB(fwdB)
+  );
+
+  // Forward multiplexers
+  wire [31:0] mem_alu_result;
+  reg  [31:0] ex_alu_a, ex_alu_b_reg;
+  
+  always @(*) begin
+    case (fwdA)
+      2'b00: ex_alu_a = ex_rs_data;
+      2'b10: ex_alu_a = mem_alu_result;
+      2'b01: ex_alu_a = wb_wdata;
+      default: ex_alu_a = ex_rs_data;
+    endcase
+  end
+
+  always @(*) begin
+    case (fwdB)
+      2'b00: ex_alu_b_reg = ex_rt_data;
+      2'b10: ex_alu_b_reg = mem_alu_result;
+      2'b01: ex_alu_b_reg = wb_wdata;
+      default: ex_alu_b_reg = ex_rt_data;
+    endcase
+  end
+
+  wire [31:0] ex_alu_b = ex_ALUSrc ? ex_imm_ext : ex_alu_b_reg;
+  wire [31:0] ex_alu_result;
+  wire        ex_alu_zero;
+
+  alu u_alu (
+    .a(ex_alu_a), .b(ex_alu_b), .ctrl(ex_ALUCtrl),
+    .y(ex_alu_result), .zero(ex_alu_zero)
+  );
+
+  // Branch logic
+  wire ex_take_branch = (ex_BranchEQ & (ex_alu_a == ex_alu_b_reg)) |
+                        (ex_BranchNE & (ex_alu_a != ex_alu_b_reg));
+  wire [31:0] ex_branch_target = ex_pc_plus4 + (ex_imm_ext << 2);
+  wire [31:0] ex_jump_target = {ex_pc_plus4[31:28], ex_jaddr, 2'b00};
+
+  wire [4:0] ex_write_reg = ex_RegDst ? ex_rd : ex_rt;
+
+  // EX/MEM pipeline register
+  wire        mem_MemWrite, mem_MemRead, mem_MemToReg;
+  wire [31:0] mem_rt_data, mem_branch_target, mem_jump_target;
+  wire        mem_take_branch, mem_Jump;
+
+  ex_mem u_exmem (
+    .clk(gclk_mem), .rstn(rstn),
+    .RegWrite_in(ex_RegWrite), .MemWrite_in(ex_MemWrite), .MemRead_in(ex_MemRead), .MemToReg_in(ex_MemToReg),
+    .alu_result_in(ex_alu_result), .rt_data_in(ex_alu_b_reg), .rd_addr_in(ex_write_reg),
+    .branch_target_in(ex_branch_target), .jump_target_in(ex_jump_target),
+    .take_branch_in(ex_take_branch), .Jump_in(ex_Jump),
+    
+    .RegWrite_out(mem_RegWrite), .MemWrite_out(mem_MemWrite), .MemRead_out(mem_MemRead), .MemToReg_out(mem_MemToReg),
+    .alu_result_out(mem_alu_result), .rt_data_out(mem_rt_data), .rd_addr_out(mem_rd_addr),
+    .branch_target_out(mem_branch_target), .jump_target_out(mem_jump_target),
+    .take_branch_out(mem_take_branch), .Jump_out(mem_Jump)
+  );
+
+  // MEM stage: Data memory
+  wire [31:0] mem_read_data;
+  data_mem u_dmem (
+    .clk(clk), .we(mem_MemWrite), .re(mem_MemRead),
+    .addr(mem_alu_result), .wdata(mem_rt_data), .rdata(mem_read_data)
+  );
+
+  // MEM/WB pipeline register
+  wire        wb_MemToReg;
+  wire [31:0] wb_alu_result, wb_mem_data;
+
+  mem_wb u_memwb (
+    .clk(gclk_wb), .rstn(rstn),
+    .RegWrite_in(mem_RegWrite), .MemToReg_in(mem_MemToReg),
+    .alu_result_in(mem_alu_result), .mem_data_in(mem_read_data), .rd_addr_in(mem_rd_addr),
+    
+    .RegWrite_out(wb_RegWrite), .MemToReg_out(wb_MemToReg),
+    .alu_result_out(wb_alu_result), .mem_data_out(wb_mem_data), .rd_addr_out(wb_rd_addr)
+  );
+
+  // WB stage
+  assign wb_wdata = wb_MemToReg ? wb_mem_data : wb_alu_result;
+
+  // PC control
+  assign pc_next = mem_Jump ? mem_jump_target :
+                   mem_take_branch ? mem_branch_target :
+                   pc_plus4;
+
+  assign if_flush = mem_Jump | mem_take_branch;
+  assign id_flush = mem_Jump | mem_take_branch;
+
+  // Hazard detection
+  hazard_unit u_hazard (
+    .id_rs(id_rs), .id_rt(id_rt), .id_op(id_op),
+    .id_is_branch(id_BranchEQ | id_BranchNE), .id_is_jump(id_Jump),
+    .ex_memread(ex_MemRead), .ex_rt(ex_rt),
+    .pc_write(pc_write_en), .ifid_write(ifid_write_en), .idex_flush(ex_flush)
+  );
+
+endmodule
+2) if_id.v (IF/ID Pipeline Register)
+verilog
+module if_id (
+  input  wire        clk,
+  input  wire        rstn,
+  input  wire        write_en,
+  input  wire        flush,
+  input  wire [31:0] pc_plus4_in,
+  input  wire [31:0] instr_in,
+  output reg  [31:0] pc_plus4_out,
+  output reg  [31:0] instr_out
+);
+  always @(posedge clk or negedge rstn) begin
+    if (!rstn) begin
+      pc_plus4_out <= 32'd0;
+      instr_out <= 32'd0;
+    end else if (flush) begin
+      pc_plus4_out <= 32'd0;
+      instr_out <= 32'd0;
+    end else if (write_en) begin
+      pc_plus4_out <= pc_plus4_in;
+      instr_out <= instr_in;
+    end
+  end
+endmodule
+3) id_ex.v (ID/EX Pipeline Register)
+verilog
+module id_ex (
+  input  wire        clk,
+  input  wire        rstn,
+  input  wire        flush,
+  input  wire        RegDst_in, RegWrite_in, ALUSrc_in,
+  input  wire        MemWrite_in, MemRead_in, MemToReg_in,
+  input  wire        BranchEQ_in, BranchNE_in, Jump_in,
+  input  wire [2:0]  ALUOp_in,
+  input  wire [31:0] pc_plus4_in,
+  input  wire [31:0] rs_data_in, rt_data_in, imm_ext_in,
+  input  wire [4:0]  rs_in, rt_in, rd_in,
+  input  wire [5:0]  func_in,
+  input  wire [25:0] jaddr_in,
+  
+  output reg         RegDst_out, RegWrite_out, ALUSrc_out,
+  output reg         MemWrite_out, MemRead_out, MemToReg_out,
+  output reg         BranchEQ_out, BranchNE_out, Jump_out,
+  output reg  [2:0]  ALUOp_out,
+  output reg  [31:0] pc_plus4_out,
+  output reg  [31:0] rs_data_out, rt_data_out, imm_ext_out,
+  output reg  [4:0]  rs_out, rt_out, rd_out,
+  output reg  [5:0]  func_out,
+  output reg  [25:0] jaddr_out
+);
+  always @(posedge clk or negedge rstn) begin
+    if (!rstn) begin
+      RegDst_out <= 1'b0; RegWrite_out <= 1'b0; ALUSrc_out <= 1'b0;
+      MemWrite_out <= 1'b0; MemRead_out <= 1'b0; MemToReg_out <= 1'b0;
+      BranchEQ_out <= 1'b0; BranchNE_out <= 1'b0; Jump_out <= 1'b0;
+      ALUOp_out <= 3'b000;
+      pc_plus4_out <= 32'd0;
+      rs_data_out <= 32'd0; rt_data_out <= 32'd0; imm_ext_out <= 32'd0;
+      rs_out <= 5'd0; rt_out <= 5'd0; rd_out <= 5'd0;
+      func_out <= 6'd0; jaddr_out <= 26'd0;
+    end else if (flush) begin
+      RegDst_out <= 1'b0; RegWrite_out <= 1'b0; ALUSrc_out <= 1'b0;
+      MemWrite_out <= 1'b0; MemRead_out <= 1'b0; MemToReg_out <= 1'b0;
+      BranchEQ_out <= 1'b0; BranchNE_out <= 1'b0; Jump_out <= 1'b0;
+      ALUOp_out <= 3'b000;
+    end else begin
+      RegDst_out <= RegDst_in; RegWrite_out <= RegWrite_in; ALUSrc_out <= ALUSrc_in;
+      MemWrite_out <= MemWrite_in; MemRead_out <= MemRead_in; MemToReg_out <= MemToReg_in;
+      BranchEQ_out <= BranchEQ_in; BranchNE_out <= BranchNE_in; Jump_out <= Jump_in;
+      ALUOp_out <= ALUOp_in;
+      pc_plus4_out <= pc_plus4_in;
+      rs_data_out <= rs_data_in; rt_data_out <= rt_data_in; imm_ext_out <= imm_ext_in;
+      rs_out <= rs_in; rt_out <= rt_in; rd_out <= rd_in;
+      func_out <= func_in; jaddr_out <= jaddr_in;
+    end
+  end
+endmodule
+4) ex_mem.v (EX/MEM Pipeline Register)
+verilog
+module ex_mem (
+  input  wire        clk,
+  input  wire        rstn,
+  input  wire        RegWrite_in,
+  input  wire        MemWrite_in, MemRead_in, MemToReg_in,
+  input  wire [31:0] alu_result_in, rt_data_in,
+  input  wire [4:0]  rd_addr_in,
+  input  wire [31:0] branch_target_in, jump_target_in,
+  input  wire        take_branch_in, Jump_in,
+  
+  output reg         RegWrite_out,
+  output reg         MemWrite_out, MemRead_out, MemToReg_out,
+  output reg  [31:0] alu_result_out, rt_data_out,
+  output reg  [4:0]  rd_addr_out,
+  output reg  [31:0] branch_target_out, jump_target_out,
+  output reg         take_branch_out, Jump_out
+);
+  always @(posedge clk or negedge rstn) begin
+    if (!rstn) begin
+      RegWrite_out <= 1'b0;
+      MemWrite_out <= 1'b0; MemRead_out <= 1'b0; MemToReg_out <= 1'b0;
+      alu_result_out <= 32'd0; rt_data_out <= 32'd0; rd_addr_out <= 5'd0;
+      branch_target_out <= 32'd0; jump_target_out <= 32'd0;
+      take_branch_out <= 1'b0; Jump_out <= 1'b0;
+    end else begin
+      RegWrite_out <= RegWrite_in;
+      MemWrite_out <= MemWrite_in; MemRead_out <= MemRead_in; MemToReg_out <= MemToReg_in;
+      alu_result_out <= alu_result_in; rt_data_out <= rt_data_in; rd_addr_out <= rd_addr_in;
+      branch_target_out <= branch_target_in; jump_target_out <= jump_target_in;
+      take_branch_out <= take_branch_in; Jump_out <= Jump_in;
+    end
+  end
+endmodule
+5) mem_wb.v (MEM/WB Pipeline Register)
+verilog
+module mem_wb (
+  input  wire        clk,
+  input  wire        rstn,
+  input  wire        RegWrite_in, MemToReg_in,
+  input  wire [31:0] alu_result_in, mem_data_in,
+  input  wire [4:0]  rd_addr_in,
+  
+  output reg         RegWrite_out, MemToReg_out,
+  output reg  [31:0] alu_result_out, mem_data_out,
+  output reg  [4:0]  rd_addr_out
+);
+  always @(posedge clk or negedge rstn) begin
+    if (!rstn) begin
+      RegWrite_out <= 1'b0; MemToReg_out <= 1'b0;
+      alu_result_out <= 32'd0; mem_data_out <= 32'd0; rd_addr_out <= 5'd0;
+    end else begin
+      RegWrite_out <= RegWrite_in; MemToReg_out <= MemToReg_in;
+      alu_result_out <= alu_result_in; mem_data_out <= mem_data_in; rd_addr_out <= rd_addr_in;
+    end
+  end
+endmodule
+6) control.v (Main Control Unit)
+verilog
+module control (
+  input  wire [5:0] op,
+  output reg        RegDst, RegWrite, ALUSrc,
+  output reg        MemWrite, MemRead, MemToReg,
+  output reg        BranchEQ, BranchNE, Jump,
+  output reg [2:0]  ALUOp
+);
+  localparam OP_R    = 6'b000000;
+  localparam OP_ADDI = 6'b001000;
+  localparam OP_LW   = 6'b100011;
+  localparam OP_SW   = 6'b101011;
+  localparam OP_BEQ  = 6'b000100;
+  localparam OP_BNE  = 6'b000101;
+  localparam OP_J    = 6'b000010;
+
+  always @(*) begin
+    // Default values
+    RegDst=0; RegWrite=0; ALUSrc=0; MemWrite=0; MemRead=0; MemToReg=0;
+    BranchEQ=0; BranchNE=0; Jump=0; ALUOp=3'b000;
+    
+    case (op)
+      OP_R:    begin RegDst=1; RegWrite=1; ALUSrc=0; ALUOp=3'b010; end
+      OP_ADDI: begin RegDst=0; RegWrite=1; ALUSrc=1; ALUOp=3'b000; end
+      OP_LW:   begin RegDst=0; RegWrite=1; ALUSrc=1; MemRead=1; MemToReg=1; ALUOp=3'b000; end
+      OP_SW:   begin ALUSrc=1; MemWrite=1; ALUOp=3'b000; end
+      OP_BEQ:  begin BranchEQ=1; ALUOp=3'b001; end
+      OP_BNE:  begin BranchNE=1; ALUOp=3'b001; end
+      OP_J:    begin Jump=1; end
+      default: ;
+    endcase
+  end
+endmodule
+7) alu_control.v (ALU Control Unit)
+verilog
+module alu_control (
+  input  wire [2:0] ALUOp,
+  input  wire [5:0] func,
+  output reg  [3:0] ALUCtrl
+);
+  // ALU Control codes: 0000=ADD, 0001=SUB, 0010=AND, 0011=OR, 0100=SLT, 0101=NOR
+  always @(*) begin
+    case (ALUOp)
+      3'b000: ALUCtrl = 4'b0000; // LW/SW/ADDI -> ADD
+      3'b001: ALUCtrl = 4'b0001; // BEQ/BNE   -> SUB
+      3'b010: begin              // R-type
+        case (func)
+          6'h20: ALUCtrl = 4'b0000; // ADD
+          6'h22: ALUCtrl = 4'b0001; // SUB
+          6'h24: ALUCtrl = 4'b0010; // AND
+          6'h25: ALUCtrl = 4'b0011; // OR
+          6'h2A: ALUCtrl = 4'b0100; // SLT
+          6'h27: ALUCtrl = 4'b0101; // NOR
+          default: ALUCtrl = 4'b0000;
+        endcase
+      end
+      default: ALUCtrl = 4'b0000;
+    endcase
+  end
+endmodule
+8) alu.v (Arithmetic Logic Unit)
+verilog
+module alu (
+  input  wire [31:0] a,
+  input  wire [31:0] b,
+  input  wire [3:0]  ctrl,
+  output reg  [31:0] y,
+  output wire        zero
+);
+  always @(*) begin
+    case (ctrl)
+      4'b0000: y = a + b;                                    // ADD
+      4'b0001: y = a - b;                                    // SUB
+      4'b0010: y = a & b;                                    // AND
+      4'b0011: y = a | b;                                    // OR
+      4'b0100: y = ($signed(a) < $signed(b)) ? 32'd1 : 32'd0; // SLT
+      4'b0101: y = ~(a | b);                                 // NOR
+      default: y = 32'd0;
+    endcase
+  end
+  
+  assign zero = (y == 32'd0);
+endmodule
+9) regfile.v (Register File)
+verilog
+module regfile (
+  input  wire        clk,
+  input  wire        we,
+  input  wire [4:0]  ra1,
+  input  wire [4:0]  ra2,
+  input  wire [4:0]  wa,
+  input  wire [31:0] wd,
+  output wire [31:0] rd1,
+  output wire [31:0] rd2
+);
+  reg [31:0] rf[0:31];
+
+  // R0 is hardwired to zero
+  assign rd1 = (ra1 == 5'd0) ? 32'd0 : rf[ra1];
+  assign rd2 = (ra2 == 5'd0) ? 32'd0 : rf[ra2];
+
+  always @(posedge clk) begin
+    if (we && (wa != 5'd0))
+      rf[wa] <= wd;
+  end
+endmodule
+10) forwarding_unit.v (Data Forwarding Unit)
+verilog
+module forwarding_unit (
+  input  wire [4:0] idex_rs,
+  input  wire [4:0] idex_rt,
+  input  wire       exmem_regwrite,
+  input  wire [4:0] exmem_rd,
+  input  wire       memwb_regwrite,
+  input  wire [4:0] memwb_rd,
+  output reg  [1:0] fwdA,
+  output reg  [1:0] fwdB
+);
+  // Forwarding control: 00 = no forward, 10 = from EX/MEM, 01 = from MEM/WB
+  always @(*) begin
+    fwdA = 2'b00;
+    fwdB = 2'b00;
+
+    // EX hazard (highest priority)
+    if (exmem_regwrite && (exmem_rd != 5'd0) && (exmem_rd == idex_rs))
+      fwdA = 2'b10;
+    if (exmem_regwrite && (exmem_rd != 5'd0) && (exmem_rd == idex_rt))
+      fwdB = 2'b10;
+
+    // MEM hazard (lower priority)
+    if (memwb_regwrite && (memwb_rd != 5'd0) && (memwb_rd == idex_rs) && 
+        !(exmem_regwrite && (exmem_rd != 5'd0) && (exmem_rd == idex_rs)))
+      fwdA = 2'b01;
+    if (memwb_regwrite && (memwb_rd != 5'd0) && (memwb_rd == idex_rt) && 
+        !(exmem_regwrite && (exmem_rd != 5'd0) && (exmem_rd == idex_rt)))
+      fwdB = 2'b01;
+  end
+endmodule
+11) hazard_unit.v (Hazard Detection Unit)
+verilog
+module hazard_unit (
+  input  wire [4:0] id_rs,
+  input  wire [4:0] id_rt,
+  input  wire [5:0] id_op,
+  input  wire       id_is_branch,
+  input  wire       id_is_jump,
+  input  wire       ex_memread,
+  input  wire [4:0] ex_rt,
+  output reg        pc_write,
+  output reg        ifid_write,
+  output reg        idex_flush
+);
+  always @(*) begin
+    // Default: no stall
+    pc_write   = 1'b1;
+    ifid_write = 1'b1;
+    idex_flush = 1'b0;
+
+    // Load-use hazard detection
+    if (ex_memread && ((ex_rt == id_rs) || (ex_rt == id_rt)) && (ex_rt != 5'd0)) begin
+      pc_write   = 1'b0;  // Stall PC
+      ifid_write = 1'b0;  // Stall IF/ID
+      idex_flush = 1'b1;  // Insert bubble in ID/EX
+    end
+  end
+endmodule
+12) sign_extend.v (Sign Extension Unit)
+verilog
+module sign_extend (
+  input  wire [15:0] in,
+  output wire [31:0] out
+);
+  assign out = {{16{in[15]}}, in};
+endmodule
+13) instr_mem.v (Instruction Memory)
+verilog
+module instr_mem (
+  input  wire [29:0] addr,
+  output wire [31:0] instr
+);
+  reg [31:0] rom [0:1023];
+  
+  initial begin
+    // Initialize with your program
+    // $readmemh("program.hex", rom);
+    
+    // Example instructions for testing
+    rom[0] = 32'h20010005;  // addi $1, $0, 5
+    rom[1] = 32'h20020003;  // addi $2, $0, 3
+    rom[2] = 32'h00221820;  // add $3, $1, $2
+    rom[3] = 32'hac030000;  // sw $3, 0($0)
+    rom[4] = 32'h8c040000;  // lw $4, 0($0)
+    rom[5] = 32'h10240001;  // beq $1, $4, 1
+    rom[6] = 32'h08000008;  // j 8
+    rom[7] = 32'h20050001;  // addi $5, $0, 1
+  end
+  
+  assign instr = rom[addr];
+endmodule
+14) data_mem.v (Data Memory)
+verilog
+module data_mem (
+  input  wire        clk,
+  input  wire        we,
+  input  wire        re,
+  input  wire [31:0] addr,
+  input  wire [31:0] wdata,
+  output wire [31:0] rdata
+);
+  reg [31:0] ram [0:1023];
+  wire [9:0] word_addr = addr[11:2];
+
+  always @(posedge clk) begin
+    if (we) 
+      ram[word_addr] <= wdata;
+  end
+
+  assign rdata = re ? ram[word_addr] : 32'd0;
+endmodule
+15) clock_gater.v (Clock Gating Cell)
+verilog
+module clock_gater (
+  input  wire clk,
+  input  wire en,
+  output wire gclk
+);
+  // Simple clock gating for simulation
+  // For ASIC: replace with integrated clock gating cell (ICG)
+  // For FPGA: use clock enable in flip-flops instead
+  assign gclk = clk & en;
+endmodule
